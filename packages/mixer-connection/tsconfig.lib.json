@@ -9,6 +9,8 @@
   "exclude": [
     "src/**/*.spec.ts",
     "src/**/*.test.ts",
+    "src/lib/test.utils.ts",
+    "src/lib/utils/mock-websocket.ts",
     "vite.config.ts",
     "vite.config.mts",
     "vitest.config.ts",

@@ -17,7 +17,7 @@ export default defineConfig({
       verbose: true,
       targets: [
         {
-          src: ['README.md', 'package.json'],
+          src: ['README.md', 'package.json', '../../LICENSE'],
           dest: '../../dist/packages/mixer-connection/',
         },
       ],
@@ -29,6 +29,7 @@ export default defineConfig({
   },
   build: {
     outDir: '../../dist/packages/mixer-connection',
+    emptyOutDir: true,
     reportCompressedSize: true,
     commonjsOptions: { transformMixedEsModules: true },
     lib: {
@@ -38,7 +39,7 @@ export default defineConfig({
       formats: ['es', 'cjs'],
     },
     rolldownOptions: {
-      external: [],
+      external: [/^rxjs(?:\/.*)?$/],
     },
   },
 });
