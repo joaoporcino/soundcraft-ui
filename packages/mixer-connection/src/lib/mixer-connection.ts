@@ -1,63 +1,36 @@
-import {
-  interval,
-  merge,
-  Subject,
-  Subscription,
-  filter,
-  switchMap,
-  takeUntil,
-  tap,
-  map,
-  retry,
-  timer,
-  firstValueFrom,
-  take,
-  delay,
-} from 'rxjs';
-import { webSocket, WebSocketSubject } from 'rxjs/webSocket';
+import { interval, merge, EMPTY, Subject, switchMap } from 'rxjs';
 
 import { ConnectionEvent, ConnectionStatus, SoundcraftUIOptions } from './types';
 
+function completion() {
+  let resolve!: () => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<void>((yes, no) => {
+    resolve = yes;
+    reject = no;
+  });
+  return { promise, resolve, reject };
+}
+
+type ConnectionAttempt = {
+  opening?: ReturnType<typeof completion>;
+  socket?: WebSocket;
+  retry?: ReturnType<typeof setTimeout>;
+  opened: boolean;
+  queued: string[];
+};
+
 export class MixerConnection {
-  /** time to wait before reconnecting after an error */
-  private reconnectTime = 2000;
-
-  /** period time for the keepalive interval messages */
-  private keepaliveTime = 1000;
-
-  private socket$: WebSocketSubject<string>;
-
-  /**
-   * closing the socket is not enough to finally end the connection.
-   * socket$.complete() only works if the socket is open.
-   * However, if there's a timed reconnect running, it will try to reconnect.
-   * socket$.complete() will have no effect.
-   * We have a separate notifier here to destroy the timed reconnect when the user actually wants to close everything
-   */
-  private forceClose$ = new Subject<void>();
-
-  /**
-   * internal message streams.
-   * can be fed from anywhere inside this class but must not be exposed
-   */
+  private attempt?: ConnectionAttempt;
+  private closing?: ReturnType<typeof completion>;
+  private _status = ConnectionStatus.Close;
   private statusSubject$ = new Subject<ConnectionEvent>();
   private outboundSubject$ = new Subject<string>();
   private inboundSubject$ = new Subject<string>();
 
-  /**
-   * active subscription that pipes socket messages into the inbound stream.
-   * Used to guard against parallel connections when connect() is called multiple times.
-   */
-  private socketSubscription?: Subscription;
-
-  private _status: ConnectionStatus = ConnectionStatus.Close;
-
-  /** public message streams */
-
   /** Connection status stream */
   status$ = this.statusSubject$.asObservable();
 
-  /** Connection status */
   get status() {
     return this._status;
   }
@@ -68,173 +41,179 @@ export class MixerConnection {
   /** All inbound messages (from mixer to client) */
   inbound$ = this.inboundSubject$.asObservable();
 
-  /** combined stream of inbound and outbound messages */
+  /** Combined stream of inbound and outbound messages */
   allMessages$ = merge(this.outbound$, this.inbound$);
 
-  constructor(options: SoundcraftUIOptions) {
-    // track connection status in synchronously readable field
-    this.statusSubject$.subscribe(status => {
-      this._status = status.type;
-    });
+  constructor(private readonly options: SoundcraftUIOptions) {
+    this.status$
+      .pipe(switchMap(event => (event.type === ConnectionStatus.Open ? interval(1000) : EMPTY)))
+      .subscribe(() => this.outboundSubject$.next('ALIVE'));
 
-    /**
-     * Wire up the websocket connection object.
-     * The connection will be established on first subscribe
-     */
-    this.socket$ = webSocket<string>({
-      url: `ws://${options.targetIP}`,
-      WebSocketCtor: options.webSocketCtor || WebSocket,
-      serializer: msg => `3:::${msg}`,
-      deserializer: ({ data }) => data,
-      openObserver: {
-        next: () => this.statusSubject$.next({ type: ConnectionStatus.Open }),
-      },
-      closingObserver: {
-        next: () => this.statusSubject$.next({ type: ConnectionStatus.Closing }),
-      },
-      closeObserver: {
-        next: () => this.statusSubject$.next({ type: ConnectionStatus.Close }),
-      },
-    });
-
-    /**
-     * Keepalive interval
-     * start on connect, stop on disconnect
-     */
-    const open$ = this.status$.pipe(filter(e => e.type === ConnectionStatus.Open));
-    const close$ = this.status$.pipe(filter(e => e.type === ConnectionStatus.Close));
-
-    open$
-      .pipe(
-        switchMap(() => interval(this.keepaliveTime).pipe(takeUntil(close$))),
-        map(() => 'ALIVE'),
-      )
-      .subscribe(msg => this.outboundSubject$.next(msg));
-
-    /** Send outbound messages to mixer */
-    this.outbound$.subscribe(this.socket$);
-  }
-
-  /** Returns a promise that resolves when the connection status becomes Open */
-  private waitForOpenStatus(): Promise<void> {
-    return firstValueFrom(
-      this.status$.pipe(
-        filter(status => status.type === ConnectionStatus.Open),
-        map(() => {
-          return;
-        }),
-      ),
-    );
-  }
-
-  /** Connect to socket and retry if connection lost */
-  connect() {
-    // Guard against parallel connections:
-    // every additional call would create another socket subscription,
-    // causing all inbound messages to be processed multiple times.
-    if (this.socketSubscription && !this.socketSubscription.closed) {
-      if (this._status === ConnectionStatus.Open) {
-        return Promise.resolve();
+    this.outbound$.subscribe(message => {
+      const attempt = this.attempt;
+      if (!attempt) return;
+      if (attempt.opened && attempt.socket && !attempt.queued.length) {
+        attempt.socket.send(`3:::${message}`);
+      } else {
+        attempt.queued.push(message);
       }
-      // a connection attempt is already in progress: wait for it to open
-      return this.waitForOpenStatus();
+    });
+  }
+
+  private report(event: ConnectionEvent) {
+    this._status = event.type;
+    this.statusSubject$.next(event);
+  }
+
+  private openSocket(attempt: ConnectionAttempt, type: ConnectionStatus) {
+    if (this.attempt !== attempt) return;
+    this.report({ type });
+    // OPENING and RECONNECTING observers may cancel synchronously.
+    if (this.attempt !== attempt) return;
+
+    const Ctor = this.options.webSocketCtor ?? WebSocket;
+    let socket: WebSocket;
+    try {
+      socket = new Ctor(`ws://${this.options.targetIP}`);
+    } catch (payload) {
+      this.report({ type: ConnectionStatus.Error, payload });
+      this.handleClose(attempt, false);
+      return;
+    }
+    attempt.socket = socket;
+    const ownsSocket = () => this.attempt === attempt && attempt.socket === socket;
+
+    socket.onopen = () => {
+      if (!ownsSocket()) return;
+      attempt.opened = true;
+      attempt.opening?.resolve();
+      attempt.opening = undefined;
+      this.report({ type: ConnectionStatus.Open });
+      for (const message of attempt.queued) {
+        if (!ownsSocket()) break;
+        socket.send(`3:::${message}`);
+      }
+      attempt.queued.length = 0;
+    };
+    socket.onmessage = ({ data }) => {
+      if (!ownsSocket() || typeof data !== 'string' || !data.startsWith('3:::')) return;
+      const message = data.slice(4);
+      if (!message.includes('\n')) {
+        this.inboundSubject$.next(message);
+        return;
+      }
+      for (const line of message.split('\n')) {
+        if (!ownsSocket()) break;
+        this.inboundSubject$.next(line);
+      }
+    };
+    socket.onerror = payload => {
+      if (!ownsSocket()) return;
+      attempt.opened = false;
+      this.report({ type: ConnectionStatus.Error, payload });
+    };
+    socket.onclose = event => {
+      if (ownsSocket()) this.handleClose(attempt, event.wasClean);
+    };
+  }
+
+  private handleClose(attempt: ConnectionAttempt, clean: boolean) {
+    if (this.attempt !== attempt) return;
+    attempt.socket = undefined;
+    attempt.opened = false;
+    attempt.queued.length = 0;
+    if (clean) {
+      this.attempt = undefined;
+      attempt.opening?.reject(
+        new DOMException('The socket closed before opening.', 'NetworkError'),
+      );
+    } else {
+      attempt.retry = setTimeout(
+        () => this.openSocket(attempt, ConnectionStatus.Reconnecting),
+        2000,
+      );
+    }
+    this.report({ type: ConnectionStatus.Close });
+  }
+
+  private start(attempt: ConnectionAttempt, closing?: Promise<void>, delayMs = 0) {
+    const start = () => {
+      if (this.attempt !== attempt) return;
+      if (delayMs) {
+        attempt.retry = setTimeout(
+          () => this.openSocket(attempt, ConnectionStatus.Opening),
+          delayMs,
+        );
+      } else {
+        this.openSocket(attempt, ConnectionStatus.Opening);
+      }
+    };
+    if (closing) void closing.then(start);
+    else start();
+  }
+
+  /** Open a connection, or wait for the one already in progress. */
+  connect(): Promise<void> {
+    const current = this.attempt;
+    if (current?.opened && current.socket?.readyState === current.socket?.OPEN) {
+      return Promise.resolve();
+    }
+    if (current) return (current.opening ??= completion()).promise;
+
+    const opening = completion();
+    const attempt = { opening, opened: false, queued: [] };
+    this.attempt = attempt;
+    this.start(attempt, this.closing?.promise);
+    return opening.promise;
+  }
+
+  private replaceAttempt(next?: ConnectionAttempt): Promise<void> | undefined {
+    const previous = this.attempt;
+    this.attempt = next;
+    if (!previous) return this.closing?.promise;
+
+    clearTimeout(previous.retry);
+    previous.queued.length = 0;
+    previous.opening?.reject(
+      new DOMException('The connection attempt was cancelled.', 'AbortError'),
+    );
+
+    const socket = previous.socket;
+    if (!socket) {
+      if (!this.closing && this.status !== ConnectionStatus.Close) {
+        this.report({ type: ConnectionStatus.Close });
+      }
+      return this.closing?.promise;
     }
 
-    this.statusSubject$.next({ type: ConnectionStatus.Opening });
-    const messages$ = this.socket$.pipe(
-      tap({
-        // report errors
-        error: payload =>
-          this.statusSubject$.next({
-            type: ConnectionStatus.Error,
-            payload,
-          }),
-      }),
-      // reconnect on error
-      retry({
-        delay: () =>
-          timer(this.reconnectTime).pipe(
-            takeUntil(this.forceClose$),
-            tap(() => this.statusSubject$.next({ type: ConnectionStatus.Reconnecting })),
-          ),
-      }),
-      filter(message => message.startsWith('3:::')), // only use messages with `3:::` prefix
-      map(message => message.slice(4)), // remove prefix
-    );
-
-    // Send all messages to our global stream that survives reconnects.
-    // One raw message can contain multiple lines with commands: split them into single emissions.
-    // Single-line messages are the common case (every VU frame, every SETD/SETS),
-    // so they take an allocation-free fast path.
-    this.socketSubscription = messages$.subscribe(message => {
-      if (message.includes('\n')) {
-        for (const line of message.split('\n')) {
-          this.inboundSubject$.next(line);
-        }
-      } else {
-        this.inboundSubject$.next(message);
-      }
-    });
-
-    // return promise that resolves when the connection is open
-    return this.waitForOpenStatus();
-
-    /*
-    // Keep for later: echo
-    this.socket$
-      .pipe(
-        filter(msg => msg === '2::')
-        // tap(msg => console.log('ECHO', msg))
-      )
-      .subscribe(msg => this.socket$.next(msg)); */
-
-    /*
-    // Keep for later: initialization messages
-    this.socket$
-      .pipe(
-        filter(msg => msg === '1::'),
-        mergeMapTo([
-          'SERIAL',
-          `USERTIME^${Date.now()}^-60`,
-          'MEDIA_GET_PLISTS',
-        ])
-      )
-      .subscribe(msg => this.socket$.next(msg));*/
+    const closing = completion();
+    this.closing = closing;
+    const finish = () => {
+      if (this.closing !== closing) return;
+      this.closing = undefined;
+      closing.resolve();
+      this.report({ type: ConnectionStatus.Close });
+    };
+    // Register before requesting close, including for a synchronous transport.
+    socket.onclose = finish;
+    this.report({ type: ConnectionStatus.Closing });
+    if (socket.readyState === socket.CLOSED) finish();
+    else socket.close();
+    return closing.promise;
   }
 
-  /** Disconnect from socket */
-  disconnect() {
-    this.socket$.complete();
-    this.forceClose$.next();
-
-    // return promise that resolves when the connection is closed
-    return firstValueFrom(
-      this.status$.pipe(
-        filter(status => status.type === ConnectionStatus.Close),
-        map(() => {
-          return;
-        }),
-      ),
-    );
+  /** Cancel any opening or retry, then wait for the owned socket to close. */
+  disconnect(): Promise<void> {
+    return this.replaceAttempt() ?? Promise.resolve();
   }
 
-  /**
-   * Reconnect to the mixer:
-   * disconnect, then wait 1 second before connecting again
-   */
-  reconnect() {
-    this.status$
-      .pipe(
-        filter(e => e.type === ConnectionStatus.Close),
-        take(1),
-        delay(1000),
-      )
-      .subscribe(() => this.connect());
-
-    this.disconnect();
-
-    // return promise that resolves when the connection is open again
-    return this.waitForOpenStatus();
+  /** Close and wait one second before starting a fresh connection attempt. */
+  reconnect(): Promise<void> {
+    const opening = completion();
+    const attempt = { opening, opened: false, queued: [] };
+    const closing = this.replaceAttempt(attempt);
+    this.start(attempt, closing, 1000);
+    return opening.promise;
   }
 
   /**

@@ -7,12 +7,15 @@ import { MockWebSocket } from './utils/mock-websocket';
 describe('MixerConnection', () => {
   let conn: MixerConnection;
   let wsMock: MockWebSocket;
+  let capturedSockets: number;
 
   beforeEach(() => {
     vi.useFakeTimers();
+    capturedSockets = 0;
 
     const WebSocketCtor = MockWebSocket.withCapture(instance => {
       wsMock = instance;
+      capturedSockets += 1;
     });
 
     conn = new MixerConnection({
@@ -143,6 +146,127 @@ describe('MixerConnection', () => {
 
         expect(messages).toEqual(['SETD^i.0.mix^0.5']);
       });
+    });
+  });
+
+  describe('connection cancellation', () => {
+    it('cancels the shared opening and waits for a handshaking socket to close', async () => {
+      const first = conn.connect();
+      const second = conn.connect();
+      const cancelled = Promise.allSettled([first, second]);
+      const socket = wsMock;
+      socket.close.mockImplementation(() => {
+        socket.readyState = MockWebSocket.CLOSING;
+      });
+      const closed = vi.fn();
+      const stopping = conn.disconnect().then(closed);
+      const repeated = conn.disconnect();
+
+      expect(socket.close).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(closed).not.toHaveBeenCalled();
+      socket.simulateClose();
+      await Promise.all([stopping, repeated]);
+      expect(await cancelled).toMatchObject([
+        { status: 'rejected', reason: { name: 'AbortError' } },
+        { status: 'rejected', reason: { name: 'AbortError' } },
+      ]);
+      expect(conn.status).toBe(ConnectionStatus.Close);
+    });
+
+    it('cancels reentrantly from OPENING before constructing the socket', async () => {
+      const openingObserver = conn.status$.subscribe(event => {
+        if (event.type === ConnectionStatus.Opening) void conn.disconnect();
+      });
+      const result = await Promise.allSettled([conn.connect()]);
+      openingObserver.unsubscribe();
+      expect(result).toMatchObject([{ status: 'rejected', reason: { name: 'AbortError' } }]);
+      expect(capturedSockets).toBe(0);
+      expect(conn.status).toBe(ConnectionStatus.Close);
+    });
+
+    it('waits for the previous CLOSE and ignores late callbacks and queued messages', async () => {
+      const first = conn.connect();
+      const cancelled = Promise.allSettled([first]);
+      const oldSocket = wsMock;
+      const lateOpen = oldSocket.onopen;
+      const lateMessage = oldSocket.onmessage;
+      const lateError = oldSocket.onerror;
+      const lateClose = oldSocket.onclose;
+      oldSocket.close.mockImplementation(() => {
+        oldSocket.readyState = MockWebSocket.CLOSING;
+      });
+      conn.sendMessage('old frame');
+
+      const stop = conn.disconnect();
+      const next = conn.connect();
+      expect(wsMock).toBe(oldSocket);
+      oldSocket.simulateClose();
+      await stop;
+
+      expect(wsMock).not.toBe(oldSocket);
+      const inbound = vi.fn();
+      conn.inbound$.subscribe(inbound);
+      lateOpen?.(new Event('open'));
+      lateError?.(new Event('error'));
+      lateClose?.(new CloseEvent('close'));
+      lateMessage?.(new MessageEvent('message', { data: '3:::late' }));
+      expect(conn.status).toBe(ConnectionStatus.Opening);
+      expect(inbound).not.toHaveBeenCalled();
+      wsMock.simulateOpen();
+      await next;
+      expect(wsMock.send).not.toHaveBeenCalled();
+      expect(await cancelled).toMatchObject([
+        { status: 'rejected', reason: { name: 'AbortError' } },
+      ]);
+      await conn.disconnect();
+    });
+
+    it('cancels automatic retry from a CLOSE observer', async () => {
+      const result = Promise.allSettled([conn.connect()]);
+      const oldSocket = wsMock;
+      conn.status$.subscribe(event => {
+        if (event.type === ConnectionStatus.Close) void conn.disconnect();
+      });
+      oldSocket.simulateClose();
+
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(wsMock).toBe(oldSocket);
+      expect(await result).toMatchObject([{ status: 'rejected', reason: { name: 'AbortError' } }]);
+    });
+
+    it('keeps waiting across a normal automatic retry', async () => {
+      const first = conn.connect();
+      const oldSocket = wsMock;
+      oldSocket.simulateClose();
+      const second = conn.connect();
+      expect(second).toBe(first);
+
+      await vi.advanceTimersByTimeAsync(1999);
+      expect(wsMock).toBe(oldSocket);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(wsMock).not.toBe(oldSocket);
+      expect(conn.status).toBe(ConnectionStatus.Reconnecting);
+      wsMock.simulateOpen();
+      await first;
+      await conn.disconnect();
+    });
+
+    it('cancels the explicit reconnect delay and allows a new connection', async () => {
+      const first = conn.connect();
+      wsMock.simulateOpen();
+      await first;
+      const oldSocket = wsMock;
+      const result = Promise.allSettled([conn.reconnect()]);
+      await conn.disconnect();
+
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(wsMock).toBe(oldSocket);
+      expect(await result).toMatchObject([{ status: 'rejected', reason: { name: 'AbortError' } }]);
+      const next = conn.connect();
+      wsMock.simulateOpen();
+      await next;
+      await conn.disconnect();
     });
   });
 
