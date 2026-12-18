@@ -15,16 +15,35 @@ const conn = new SoundcraftUI(mixerIP);
 // OR
 const conn = new SoundcraftUI({ targetIP: mixerIP });
 
-conn.connect(); // open connection
+await conn.connect(); // open connection
 
-conn.disconnect(); // close connection
-conn.reconnect(); // close connection and reconnect after timeout
+await conn.disconnect(); // close connection
+await conn.reconnect(); // close connection and reconnect after timeout
 ```
 
-All three methods return a Promise that resolves when the operation has finished.
-This is useful when you want to wait for the connection to be open before you start using the mixer.
-Please note that these Promises will not reject on errors.
-If you want to receive errors, use the `status$` Observable instead.
+All three methods return a `Promise<void>`. Handle rejection when starting a
+connection that the caller may cancel.
 
-Calling `connect()` while a connection is already open or being established has no additional effect:
-the method just returns a Promise that resolves when the connection is open.
+- `connect()` resolves when the owned socket opens. Concurrent calls during
+  opening or an automatic retry wait for the same attempt. When the socket is
+  already open, another call resolves immediately.
+- `disconnect()` cancels the pending opening or retry. Callers waiting for
+  that opening receive a rejection with name `AbortError`. The disconnect
+  promise resolves when there is no socket or after the owned socket closes,
+  including a socket still handshaking. Repeated calls share the same close.
+- `reconnect()` cancels the previous attempt and starts a new one one second
+  after closing. An explicit disconnect also cancels this scheduled opening.
+
+A transport error is reported on `status$`. An abnormal close can retry after
+two seconds while the attempt still belongs to the connection. Closing before
+opening without a retry rejects the waiting call. Cancellation stops retries,
+discards queued messages from that attempt and ignores its late callbacks.
+Messages sent without an active attempt are not queued. A new
+connection waits for any prior close and can only resolve on its own `OPEN`.
+Cancellation from inside an `OPENING` callback also prevents socket creation.
+Status observers receive the opening and closing transitions in order, even
+when an observer cancels during notification.
+
+`SoundcraftUI.connect()` and `SoundcraftUI.reconnect()` additionally wait for
+initial mixer parameters after the transport opens. To observe the transport
+phase directly, use `SoundcraftUI.conn`.
