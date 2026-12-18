@@ -178,8 +178,12 @@ describe('MixerConnection', () => {
       const openingObserver = conn.status$.subscribe(event => {
         if (event.type === ConnectionStatus.Opening) void conn.disconnect();
       });
+      const statuses: ConnectionStatus[] = [];
+      const statusObserver = conn.status$.subscribe(event => statuses.push(event.type));
       const result = await Promise.allSettled([conn.connect()]);
       openingObserver.unsubscribe();
+      statusObserver.unsubscribe();
+      expect(statuses).toEqual([ConnectionStatus.Opening, ConnectionStatus.Close]);
       expect(result).toMatchObject([{ status: 'rejected', reason: { name: 'AbortError' } }]);
       expect(capturedSockets).toBe(0);
       expect(conn.status).toBe(ConnectionStatus.Close);

@@ -1,4 +1,4 @@
-import { interval, merge, EMPTY, Subject, switchMap } from 'rxjs';
+import { interval, merge, EMPTY, queueScheduler, Subject, switchMap } from 'rxjs';
 
 import { ConnectionEvent, ConnectionStatus, SoundcraftUIOptions } from './types';
 
@@ -61,16 +61,22 @@ export class MixerConnection {
   }
 
   private report(event: ConnectionEvent) {
-    this._status = event.type;
-    this.statusSubject$.next(event);
+    queueScheduler.schedule(() => {
+      this._status = event.type;
+      this.statusSubject$.next(event);
+    });
   }
 
   private openSocket(attempt: ConnectionAttempt, type: ConnectionStatus) {
     if (this.attempt !== attempt) return;
     this.report({ type });
-    // OPENING and RECONNECTING observers may cancel synchronously.
-    if (this.attempt !== attempt) return;
+    // Let every observer see the transition before constructing the socket.
+    queueScheduler.schedule(() => {
+      if (this.attempt === attempt) this.attachSocket(attempt);
+    });
+  }
 
+  private attachSocket(attempt: ConnectionAttempt) {
     const Ctor = this.options.webSocketCtor ?? WebSocket;
     let socket: WebSocket;
     try {

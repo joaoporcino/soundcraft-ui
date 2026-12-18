@@ -41,6 +41,8 @@ discards queued messages from that attempt and ignores its late callbacks.
 Messages sent without an active attempt are not queued. A new
 connection waits for any prior close and can only resolve on its own `OPEN`.
 Cancellation from inside an `OPENING` callback also prevents socket creation.
+Status observers receive the opening and closing transitions in order, even
+when an observer cancels during notification.
 
 `SoundcraftUI.connect()` and `SoundcraftUI.reconnect()` additionally wait for
 initial mixer parameters after the transport opens. To observe the transport
