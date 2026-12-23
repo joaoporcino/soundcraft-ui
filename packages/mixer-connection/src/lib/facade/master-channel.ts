@@ -20,6 +20,12 @@ import {
   linearMappingValueToRange,
 } from '../utils/value-converters/value-converters';
 import { ChannelEq } from './eq/channel-eq';
+import { Compressor } from './processing/compressor';
+import { Deesser } from './processing/deesser';
+import { Digitech } from './processing/digitech';
+import { Gate } from './processing/gate';
+import { GraphicEq } from './processing/graphic-eq';
+import { assertChannelType } from './processing/processor';
 
 /**
  * Represents a channel on the master bus
@@ -67,6 +73,78 @@ export class MasterChannel extends Channel implements PannableChannel {
   );
 
   private channelEq?: ChannelEq;
+  private channelGate?: Gate;
+  private channelCompressor?: Compressor;
+  private channelDeesser?: Deesser;
+  private channelDigitech?: Digitech;
+  private channelGraphicEq?: GraphicEq;
+
+  /** Phase invert state of the channel. Only input, line and AUX channels. */
+  get invert$() {
+    this.assertInvertChannelType();
+    return this.store.state$.pipe(selectBoolean(`${this.fullChannelId}.invert`));
+  }
+
+  /** Gate of the channel (input, line, player, FX, sub group and AUX channels) */
+  get gate(): Gate {
+    this.channelGate ??= new Gate(
+      this.conn,
+      this.store,
+      this.channelType,
+      this.fullChannelId,
+      () => this.linkedChannelIds,
+    );
+    return this.channelGate;
+  }
+
+  /** Compressor of the channel (input, line, player, FX, sub group and AUX channels) */
+  get compressor(): Compressor {
+    this.channelCompressor ??= new Compressor(
+      this.conn,
+      this.store,
+      this.channelType,
+      this.fullChannelId,
+      () => this.linkedChannelIds,
+    );
+    return this.channelCompressor;
+  }
+
+  /** De-esser of the channel (input channels only) */
+  get deesser(): Deesser {
+    this.channelDeesser ??= new Deesser(
+      this.conn,
+      this.store,
+      this.channelType,
+      this.fullChannelId,
+      () => this.linkedChannelIds,
+    );
+    return this.channelDeesser;
+  }
+
+  /** DigiTech amp simulation (input channels 1 and 2 only) */
+  get digitech(): Digitech {
+    this.channelDigitech ??= new Digitech(
+      this.conn,
+      this.store,
+      this.channelType,
+      this.channel,
+      this.fullChannelId,
+      () => this.linkedChannelIds,
+    );
+    return this.channelDigitech;
+  }
+
+  /** Graphic EQ of the channel (AUX channels only, other channels have `eq`) */
+  get graphicEq(): GraphicEq {
+    this.channelGraphicEq ??= new GraphicEq(
+      this.conn,
+      this.store,
+      this.channelType,
+      this.fullChannelId,
+      () => this.linkedChannelIds,
+    );
+    return this.channelGraphicEq;
+  }
 
   /**
    * Parametric EQ of the channel (4 bands, high-pass and low-pass filter).
@@ -148,6 +226,25 @@ export class MasterChannel extends Channel implements PannableChannel {
   /** Toggle SOLO state for the channel */
   toggleSolo() {
     this.solo$.pipe(take(1)).subscribe(solo => this.setSolo(!solo));
+  }
+
+  private assertInvertChannelType() {
+    assertChannelType(this.channelType, ['i', 'l', 'a'], 'Phase invert');
+  }
+
+  /**
+   * Set the phase invert state (input, line and AUX channels).
+   * Phase is a property of a single signal, so a stereo-linked partner is not changed.
+   * @param value `true` inverts the phase
+   */
+  setInvert(value: boolean) {
+    this.assertInvertChannelType();
+    this.conn.setdBool(`${this.fullChannelId}.invert`, value);
+  }
+
+  /** Toggle the phase invert state */
+  toggleInvert() {
+    this.invert$.pipe(take(1)).subscribe(invert => this.setInvert(!invert));
   }
 
   private multiTrackAssertChannelType() {

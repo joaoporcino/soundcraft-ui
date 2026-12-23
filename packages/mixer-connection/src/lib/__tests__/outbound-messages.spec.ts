@@ -13,6 +13,100 @@ describe('Outbound messages', () => {
     conn.conn.allMessages$.subscribe(msg => (message = msg));
   });
 
+  it('gate, compressor, de-esser, DigiTech, phase invert and graphic EQ', () => {
+    const input = conn.master.input(1);
+
+    input.gate.setBypass(true);
+    expect(message).toBe('SETD^i.0.gate.bypass^1');
+
+    input.gate.setThresholdDB(-42);
+    expect(message).toBe('SETD^i.0.gate.thresh^0.5');
+
+    input.gate.setAttackMs(400);
+    expect(message).toBe('SETD^i.0.gate.attack^1');
+
+    input.gate.setHoldMs(1);
+    expect(message).toBe('SETD^i.0.gate.hold^0');
+
+    input.gate.setReleaseMs(2000);
+    expect(message).toBe('SETD^i.0.gate.release^1');
+
+    input.gate.setDepthDB(-30);
+    expect(message).toBe('SETD^i.0.gate.depth^0.5');
+
+    input.compressor.setBypass(true);
+    expect(message).toBe('SETD^i.0.dyn.bypass^1');
+
+    input.compressor.setThresholdDB(-6);
+    expect(message).toBe('SETD^i.0.dyn.threshold^0.875');
+
+    input.compressor.setRatioToOne(4);
+    expect(message).toBe('SETD^i.0.dyn.ratio^0.25');
+
+    input.compressor.setAttackMs(1);
+    expect(message).toBe('SETD^i.0.dyn.attack^0');
+
+    input.compressor.setReleaseMs(2000);
+    expect(message).toBe('SETD^i.0.dyn.release^1');
+
+    input.compressor.setOutputGainDB(12);
+    expect(message).toBe('SETD^i.0.dyn.outgain^0.5');
+
+    input.compressor.setSoftKnee(true);
+    expect(message).toBe('SETD^i.0.dyn.softknee^1');
+
+    conn.master.player(1).compressor.setAutoGain(true);
+    expect(message).toBe('SETD^p.0.dyn.autogain^1');
+
+    conn.master.compressor.bypass();
+    expect(message).toBe('SETD^m.dyn.bypass^1');
+
+    conn.master.compressor.right.setThreshold(0.5);
+    expect(message).toBe('SETD^m.dyn.r.threshold^0.5');
+
+    conn.master.compressor.setLinked(false);
+    expect(message).toBe('SETD^m.dyn.linked^0');
+
+    input.deesser.enable();
+    expect(message).toBe('SETD^i.0.deesser.enabled^1');
+
+    input.deesser.setFrequencyHz(15000);
+    expect(message).toBe('SETD^i.0.deesser.freq^1');
+
+    input.deesser.setThresholdDB(6);
+    expect(message).toBe('SETD^i.0.deesser.threshold^1');
+
+    input.deesser.setRatioToOne(2.5);
+    expect(message).toBe('SETD^i.0.deesser.ratio^0.4');
+
+    input.digitech.setEnabled(true);
+    expect(message).toBe('SETD^i.0.digitech.enabled^1');
+
+    input.digitech.setTone('treble', 0.5);
+    expect(message).toBe('SETD^i.0.digitech.treble^0.5');
+
+    input.setInvert(true);
+    expect(message).toBe('SETD^i.0.invert^1');
+
+    conn.master.setInvertL(true);
+    expect(message).toBe('SETD^m.l.invert^1');
+
+    conn.master.setInvertR(true);
+    expect(message).toBe('SETD^m.r.invert^1');
+
+    conn.master.aux(1).graphicEq.band(3).setGainDB(15);
+    expect(message).toBe('SETD^a.0.eq.peak.2^1');
+
+    conn.master.aux(1).graphicEq.setBypass(true);
+    expect(message).toBe('SETD^a.0.eq.bypass^1');
+
+    conn.master.graphicEq.left.setLowPass(0.5);
+    expect(message).toBe('SETD^m.eq.lpf.l^0.5');
+
+    conn.master.graphicEq.setLinked(true);
+    expect(message).toBe('SETD^m.eq.linked^1');
+  });
+
   it('master', () => {
     conn.master.setFaderLevel(0.8);
     expect(message).toBe('SETD^m.mix^0.8');

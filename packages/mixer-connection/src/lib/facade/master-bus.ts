@@ -4,6 +4,7 @@ import { MixerConnection } from '../mixer-connection';
 import { MixerStore } from '../state/mixer-store';
 import {
   select,
+  selectBoolean,
   selectMasterDelay,
   selectMasterDim,
   selectMasterPan,
@@ -16,6 +17,8 @@ import { Easings } from '../utils/transitions/easings';
 import { DBToFaderValue, faderValueToDB } from '../utils/value-converters';
 import { sanitizeDelayValue } from '../utils/value-converters/value-converters';
 import { DelayableMasterChannel } from './delayable-master-channel';
+import { MasterCompressor } from './processing/compressor';
+import { MasterGraphicEq } from './processing/graphic-eq';
 import { FadeableChannel, PannableChannel } from './interfaces';
 import { MasterChannel } from './master-channel';
 
@@ -42,7 +45,36 @@ export class MasterBus implements FadeableChannel, PannableChannel {
   /** RIGHT DELAY (ms) of the master */
   readonly delayR$ = this.store.state$.pipe(select(selectMasterDelay('R')));
 
+  /** Phase invert state of the left master output */
+  readonly invertL$ = this.store.state$.pipe(selectBoolean('m.l.invert'));
+  /** Phase invert state of the right master output */
+  readonly invertR$ = this.store.state$.pipe(selectBoolean('m.r.invert'));
+
   private transitionSources$ = new Subject<TransitionSource>();
+  private masterCompressor?: MasterCompressor;
+  private masterGraphicEq?: MasterGraphicEq;
+
+  /** Compressor of the master bus */
+  get compressor(): MasterCompressor {
+    this.masterCompressor ??= new MasterCompressor(this.conn, this.store);
+    return this.masterCompressor;
+  }
+
+  /** Graphic EQ of the master bus */
+  get graphicEq(): MasterGraphicEq {
+    this.masterGraphicEq ??= new MasterGraphicEq(this.conn, this.store);
+    return this.masterGraphicEq;
+  }
+
+  /** Set the phase invert state of the left master output */
+  setInvertL(value: boolean) {
+    this.conn.setdBool('m.l.invert', value);
+  }
+
+  /** Set the phase invert state of the right master output */
+  setInvertR(value: boolean) {
+    this.conn.setdBool('m.r.invert', value);
+  }
 
   constructor(
     private conn: MixerConnection,

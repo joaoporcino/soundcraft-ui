@@ -20,6 +20,7 @@ export * from './mtx-master-channel';
 export * from './multi-track-recorder';
 export * from './mute-group';
 export * from './player';
+export * from './processing/index';
 export * from './send-channel';
 export * from './show-controller';
 export * from './volume-bus';
